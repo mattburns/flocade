@@ -24,8 +24,8 @@
     #menu h1 { font-family: 'Press Start 2P', monospace; font-size: clamp(1.6rem, 7vw, 2.6rem);
       color: var(--yellow); text-shadow: 4px 4px 0 var(--pink); letter-spacing: 0.1em; }
     #menu .tag { color: var(--cyan); font-family: 'Press Start 2P', monospace; font-size: 0.55rem; opacity: 0.9; }
-    #grid { display: grid; grid-template-columns: repeat(2, minmax(130px, 170px)); gap: 0.8rem; margin-top: 0.6rem; }
-    @media (min-width: 720px) { #grid { grid-template-columns: repeat(4, 160px); } }
+    #grid { display: grid; grid-template-columns: repeat(3, minmax(0, 150px)); gap: 0.7rem; margin-top: 0.6rem; }
+    @media (min-width: 720px) { #grid { grid-template-columns: repeat(5, minmax(0, 150px)); } }
     .tile { background: #170b36; border: 2px solid #3a1d77; border-radius: 14px; cursor: pointer;
       padding: 1rem 0.5rem 0.8rem; display: flex; flex-direction: column; align-items: center; gap: 0.55rem;
       color: #fff; transition: transform 0.12s, border-color 0.12s, box-shadow 0.12s; }
@@ -45,12 +45,14 @@
     #modeTitle { font-family: 'Press Start 2P', monospace; font-size: 0.7rem; color: var(--yellow);
       text-shadow: 2px 2px 0 rgba(255, 46, 136, 0.7); flex: 1; text-align: center; }
     #tools { position: fixed; bottom: calc(0.8rem + env(safe-area-inset-bottom)); left: 0; right: 0; z-index: 5;
-      display: flex; justify-content: center; gap: 0.55rem; pointer-events: none; }
+      display: flex; flex-wrap: wrap; justify-content: center; gap: 0.55rem; padding: 0 0.5rem; pointer-events: none; }
     #tools button { pointer-events: auto; background: rgba(23, 11, 54, 0.88); color: #fff;
       border: 2px solid #3a1d77; border-radius: 12px; font-family: 'Press Start 2P', monospace;
       font-size: 0.55rem; padding: 0.65rem 0.75rem; cursor: pointer; }
     #tools button.on { border-color: var(--yellow); color: var(--yellow); box-shadow: 0 0 12px rgba(255, 230, 0, 0.35); }
     #tools button.dot { width: 44px; height: 44px; border-radius: 50%; padding: 0; font-size: 1rem; }
+    #tools button.sw { width: 38px; height: 38px; border-radius: 50%; padding: 0; border-color: rgba(255, 255, 255, 0.35); }
+    #tools button.sw.on { border-color: #fff; box-shadow: 0 0 0 2px var(--bg), 0 0 0 4px var(--yellow); }
     #hint { position: fixed; bottom: calc(4.6rem + env(safe-area-inset-bottom)); left: 50%; transform: translateX(-50%);
       z-index: 5; background: rgba(13, 2, 33, 0.75); border-radius: 999px; padding: 0.5rem 1rem;
       font-size: 0.8rem; color: #cfd6ff; white-space: nowrap; max-width: 94vw; overflow: hidden; text-overflow: ellipsis;
@@ -1828,13 +1830,1069 @@
       },
     };
 
+    /* ================= MODE: carve (wood turning on a lathe, then spray paint) ================= */
+    // The wood is a true solid texture: growth rings, knots, sapwood and bark are all
+    // functions of position inside the log, so whatever the chisel exposes is "really there".
+    const WOOD_VERT = `
+attribute vec3 aSt;
+varying vec3 vLocal;
+varying vec2 vPuv;
+varying vec3 vSt;
+`;
+    const WOOD_FRAG = `
+uniform float uRw;
+uniform float uBt;
+uniform float uSeed;
+uniform vec3 uK1;
+uniform vec3 uK2;
+uniform sampler2D uPaint;
+varying vec3 vLocal;
+varying vec2 vPuv;
+varying vec3 vSt;
+float wRough;
+float wH;
+float wFib;
+float h31(vec3 p) {
+  p = fract(p * vec3(0.1031, 0.1030, 0.0973));
+  p += dot(p, p.yxz + 33.33);
+  return fract((p.x + p.y) * p.z);
+}
+float vn(vec3 p) {
+  vec3 i = floor(p), f = fract(p);
+  f = f * f * (3.0 - 2.0 * f);
+  return mix(mix(mix(h31(i), h31(i + vec3(1, 0, 0)), f.x), mix(h31(i + vec3(0, 1, 0)), h31(i + vec3(1, 1, 0)), f.x), f.y),
+             mix(mix(h31(i + vec3(0, 0, 1)), h31(i + vec3(1, 0, 1)), f.x), mix(h31(i + vec3(0, 1, 1)), h31(i + vec3(1, 1, 1)), f.x), f.y), f.z);
+}
+float fbm(vec3 p) { return 0.5 * vn(p) + 0.3 * vn(p * 2.03 + 7.1) + 0.2 * vn(p * 4.1 + 3.7); }
+vec3 lin(vec3 c) { return pow(c, vec3(2.2)); }
+// a knot is a branch growing out from the pith: returns distance in knot-radii
+float knotD(vec3 p, vec2 q, vec3 K) {
+  vec2 dir = vec2(cos(K.y), sin(K.y));
+  float a = dot(q, dir);
+  float side = dot(q, vec2(-dir.y, dir.x));
+  float d = length(vec2(p.x - K.x, side));
+  float kr = K.z * (0.35 + 0.9 * max(a, 0.0));
+  return a > 0.02 ? d / kr : 99.0;
+}
+vec3 woodCol(vec3 p) {
+  vec2 c = vec2(0.05 * sin(p.x * 0.9 + uSeed) + 0.02 * sin(p.x * 2.7), 0.045 * cos(p.x * 1.2 + uSeed * 1.7));
+  vec2 q = p.yz - c;
+  float rad = length(q);
+  float kn = min(knotD(p, q, uK1), knotD(p, q, uK2));
+  float warp = fbm(vec3(p.x * 0.45 + uSeed, q * 1.8));
+  float rr = rad + 0.07 * (warp - 0.5) + 0.10 * exp(-kn * kn * 0.35);
+  float ring = fract(rr * 21.0);
+  float lw = smoothstep(0.35, 0.9, ring) * (1.0 - smoothstep(0.9, 1.0, ring));
+  float sap = smoothstep(0.48, 0.66, rad);
+  vec3 early = mix(vec3(0.80, 0.57, 0.34), vec3(0.93, 0.79, 0.56), sap);
+  vec3 late = mix(vec3(0.50, 0.28, 0.13), vec3(0.74, 0.54, 0.31), sap);
+  vec3 col = mix(early, late, lw);
+  wFib = vn(vec3(p.x * 2.2, q * 70.0));
+  col *= 0.9 + 0.2 * wFib;
+  float pores = vn(vec3(p.x * 9.0, q * 160.0));
+  col *= 1.0 - 0.2 * smoothstep(0.72, 0.9, pores) * (0.4 + 0.6 * (1.0 - lw));
+  col *= 0.92 + 0.16 * vn(vec3(p.x * 0.6 + uSeed, q * 3.0));
+  float kin = 1.0 - smoothstep(0.8, 1.1, kn);
+  vec3 kcol = mix(vec3(0.27, 0.13, 0.06), vec3(0.46, 0.25, 0.12), 0.5 + 0.5 * sin(kn * 14.0));
+  col = mix(col, kcol, kin);
+  col *= 1.0 - 0.28 * (1.0 - smoothstep(1.0, 1.9, kn)) * (1.0 - kin);
+  return lin(col);
+}
+`;
+    const WOOD_COLOR = `
+{
+  vec3 p = vLocal;
+  float rad0 = length(p.yz);
+  float cut = vSt.x, pol = vSt.y;
+  vec3 wc = woodCol(p);
+  float aa = clamp(1.6 - fwidth(p.x) * 40.0, 0.0, 1.0);
+  wH = (1.0 - pol) * 0.0011 * sin(p.x * 120.0 + 3.0 * vn(vec3(p.x * 3.0, p.yz * 2.0))) * aa + wFib * 0.001;
+  wRough = mix(0.68, 0.36, pol);
+  float bt = (rad0 - uRw) / uBt;
+  if (bt > -0.05) {
+    float t = clamp(bt, 0.0, 1.0);
+    float n = fbm(vec3(p.x * 5.0 + uSeed, p.yz * 16.0));
+    float n2 = vn(vec3(p.x * 30.0, p.yz * 70.0));
+    vec3 nat = mix(vec3(0.10, 0.07, 0.055), vec3(0.42, 0.34, 0.27), smoothstep(0.3, 0.95, t)) * (0.7 + 0.6 * n);
+    nat = mix(nat, vec3(0.34, 0.42, 0.22), smoothstep(0.62, 0.85, n2 * t) * 0.45);
+    vec3 cutc = mix(vec3(0.82, 0.66, 0.40), vec3(0.58, 0.30, 0.16), smoothstep(0.06, 0.3, t));
+    cutc = mix(cutc, vec3(0.2, 0.14, 0.1), smoothstep(0.75, 0.95, t));
+    cutc *= 0.85 + 0.3 * n2;
+    float m = smoothstep(-0.05, 0.05, bt);
+    wc = mix(wc, lin(mix(nat, cutc, cut)), m);
+    wRough = mix(wRough, 0.95, m);
+    wH = mix(wH, (n * 0.03 + n2 * 0.008) * (1.0 - 0.7 * cut), m);
+  }
+  wc *= vSt.z;
+  vec4 pt = texture2D(uPaint, vPuv);
+  float pa = pt.a * step(-0.5, vPuv.y);
+  wc = mix(wc, pt.rgb, pa);
+  wRough = mix(wRough, 0.3, pa);
+  wH *= 1.0 - 0.75 * pa;
+  diffuseColor.rgb = wc;
+}
+`;
+    const WOOD_BUMP = `
+{
+  vec3 dpx = dFdx(-vViewPosition), dpy = dFdy(-vViewPosition);
+  float hx = dFdx(wH), hy = dFdy(wH);
+  vec3 r1 = cross(dpy, normal), r2 = cross(normal, dpx);
+  float det = dot(dpx, r1);
+  vec3 g = sign(det) * (hx * r1 + hy * r2);
+  normal = normalize(abs(det) * normal - g);
+}
+`;
+
+    const carve = {
+      title: 'CARVE', hint: 'press the chisel into the spinning log · carve the glowing shape',
+      cam: { pos: [0, 2.4, 9], look: [0, 1.5, 0] }, fov: 40,
+      N: 220, M: 96, L: 4.6, RW: 0.78, BT: 0.08, AY: 1.75, MINR: 0.09, TW: 512, TH: 512, STAND: 0.85,
+      SHAPES: {
+        bottle: { em: '🍾', len: 3.5, pts: [[0, 0.2], [0.035, 0.21], [0.07, 0.155], [0.24, 0.155], [0.42, 0.5], [0.52, 0.6], [0.93, 0.6], [1, 0.5]] },
+        cup: { em: '🥤', len: 2.3, lin: true, pts: [[0, 0.68], [0.9, 0.5], [1, 0.44]] },
+        vase: { em: '🏺', len: 3.2, pts: [[0, 0.6], [0.14, 0.3], [0.33, 0.55], [0.5, 0.36], [0.77, 0.68], [0.95, 0.56], [1, 0.48]] },
+      },
+      COLORS: [['red', '#ff2b2b'], ['orange', '#ff8a1f'], ['yellow', '#ffe600'], ['green', '#2fd655'], ['blue', '#2a7bff'],
+        ['purple', '#9b3bff'], ['pink', '#ff5fb0'], ['white', '#ffffff'], ['black', '#15121c']],
+
+      build(c) {
+        const sc = this.scene = c.scene;
+        const { N, M } = this;
+        makeFloor(sc, { color: 0x140830, y: -0.32 });
+        stdLights(sc, { amb: 0.85, dirI: 2.3, dirPos: [2.5, 8, 6], shadowSize: 6.5 });
+        const fill = new THREE.PointLight(0xffc890, 14, 16);
+        fill.position.set(-3, 3.2, 4.5);
+        sc.add(fill);
+
+        Object.assign(this, {
+          stage: 'carve', tool: 'chisel', shape: 'bottle', spin: 0, spinV: -8, held: false, ptrId: null,
+          side: -1, tipX: 0, tipD: 2, emitAcc: 0, cutLevel: 0, barkCut: 0, sandLevel: 0, lastBuzz: 0, lastCrk: 0,
+          lastMatch: 0, matched: false, spraying: null, paintIdx: 0, tw: 0, piece: null, log: null, stubs: [],
+          pieceLen: 3, RO: this.RW + this.BT, range: { i0: 0, i1: N },
+        });
+        this.prof = new Float32Array(N + 1);
+        this.pol = new Float32Array(N + 1);
+        this.targ = new Float32Array(N + 1);
+        this.cosT = new Float32Array(M + 1);
+        this.sinT = new Float32Array(M + 1);
+        for (let j = 0; j <= M; j++) {
+          this.cosT[j] = Math.cos(j / M * Math.PI * 2);
+          this.sinT[j] = Math.sin(j / M * Math.PI * 2);
+        }
+        this.camPos = new THREE.Vector3(...this.cam.pos);
+        this.camLook = new THREE.Vector3(...this.cam.look);
+        this.inv = new THREE.Matrix4();
+        this.dummy = new THREE.Object3D();
+
+        // paint layer: float accumulation buffer mirrored into an 8-bit texture
+        this.paintF = new Float32Array(this.TW * this.TH * 4);
+        this.paintU8 = new Uint8Array(this.TW * this.TH * 4);
+        const pt = this.paintTex = new THREE.DataTexture(this.paintU8, this.TW, this.TH, THREE.RGBAFormat);
+        pt.colorSpace = THREE.SRGBColorSpace;
+        pt.wrapS = THREE.RepeatWrapping;
+        pt.magFilter = pt.minFilter = THREE.LinearFilter;
+        pt.needsUpdate = true;
+
+        this.U = {
+          uRw: { value: this.RW }, uBt: { value: this.BT }, uSeed: { value: 0 },
+          uK1: { value: new THREE.Vector3() }, uK2: { value: new THREE.Vector3() }, uPaint: { value: pt },
+        };
+        const wm = this.woodMat = new THREE.MeshStandardMaterial({ roughness: 0.7, metalness: 0, envMapIntensity: 0.45 });
+        wm.onBeforeCompile = sh => {
+          Object.assign(sh.uniforms, this.U);
+          sh.vertexShader = WOOD_VERT + sh.vertexShader.replace('#include <begin_vertex>',
+            '#include <begin_vertex>\nvLocal = position; vPuv = uv; vSt = aSt;');
+          sh.fragmentShader = WOOD_FRAG + sh.fragmentShader
+            .replace('#include <color_fragment>', WOOD_COLOR)
+            .replace('#include <roughnessmap_fragment>', '#include <roughnessmap_fragment>\nroughnessFactor = wRough;')
+            .replace('#include <normal_fragment_maps>', '#include <normal_fragment_maps>\n' + WOOD_BUMP);
+        };
+
+        this.buildLathe();
+        this.buildStand();
+        this.buildProps();
+        this.newLog(false);
+        this.setShape('bottle');
+        this.setTools();
+
+        this.loopMotor = AU.loop({ type: 'lowpass', freq: 95, q: 2, max: 0.3 });
+        this.loopCut = AU.loop({ type: 'bandpass', freq: 1300, q: 1.1, max: 0.42 });
+        this.loopLow = AU.loop({ type: 'lowpass', freq: 320, q: 0.7, max: 0.3 });
+        this.loopSand = AU.loop({ type: 'highpass', freq: 3200, q: 0.5, max: 0.28 });
+        this.loopSpray = AU.loop({ type: 'highpass', freq: 4300, q: 0.4, max: 0.3 });
+        this.frame(0, true);
+      },
+
+      /* ---------- scenery ---------- */
+      buildLathe() {
+        const g = this.lathe = new THREE.Group();
+        this.scene.add(g);
+        const { L, AY } = this;
+        const std = (color, rough = 0.5, metal = 0.3) => new THREE.MeshStandardMaterial({ color, roughness: rough, metalness: metal });
+        const add = (geo, mat, x, y, z, parent = g) => {
+          const m = new THREE.Mesh(geo, mat);
+          m.position.set(x, y, z);
+          m.castShadow = m.receiveShadow = true;
+          parent.add(m);
+          return m;
+        };
+        const teal = std(0x0aa5b5, 0.45, 0.35), steel = std(0x9aa3c4, 0.3, 0.85), yellow = std(0xffe600, 0.5, 0.2);
+        add(new THREE.BoxGeometry(9.8, 0.32, 3.6), std(0x2a1560, 0.85, 0), 0, -0.16, 0);          // bench
+        add(new THREE.BoxGeometry(L + 3.1, 0.2, 0.8), std(0x39406e, 0.4, 0.7), 0, 0.4, 0);        // bed
+        add(new THREE.BoxGeometry(0.5, 0.3, 0.95), std(0x39406e, 0.4, 0.7), -3.2, 0.15, 0);
+        add(new THREE.BoxGeometry(0.5, 0.3, 0.95), std(0x39406e, 0.4, 0.7), 3.2, 0.15, 0);
+        // headstock
+        const hx = -L / 2 - 1.0, hTop = AY + 0.6;
+        add(new THREE.BoxGeometry(1.1, hTop - 0.5, 1.2), teal, hx, (hTop + 0.5) / 2, 0);
+        add(new THREE.BoxGeometry(1.13, 0.12, 1.23), yellow, hx, hTop - 0.3, 0);
+        const ch = this.chuck = new THREE.Group();
+        ch.position.set(-L / 2, AY, 0);
+        g.add(ch);
+        const disc = add(new THREE.CylinderGeometry(0.5, 0.5, 0.3, 28), steel, -0.19, 0, 0, ch);
+        disc.rotation.z = Math.PI / 2;
+        const sp = add(new THREE.CylinderGeometry(0.16, 0.16, 0.3, 14), steel, -0.4, 0, 0, ch);
+        sp.rotation.z = Math.PI / 2;
+        for (let k = 0; k < 3; k++) {
+          const a = k / 3 * Math.PI * 2;
+          const jaw = add(new THREE.BoxGeometry(0.12, 0.2, 0.14), yellow, -0.36, Math.cos(a) * 0.36, Math.sin(a) * 0.36, ch);
+          jaw.rotation.x = a;
+        }
+        // tailstock
+        const tx = L / 2 + 1.0, tTop = AY + 0.4;
+        add(new THREE.BoxGeometry(0.8, tTop - 0.5, 0.95), teal, tx, (tTop + 0.5) / 2, 0);
+        const quill = add(new THREE.CylinderGeometry(0.13, 0.13, 0.5, 14), steel, L / 2 + 0.52, AY, 0);
+        quill.rotation.z = Math.PI / 2;
+        const cone = add(new THREE.ConeGeometry(0.13, 0.28, 14), steel, L / 2 + 0.15, AY, 0);
+        cone.rotation.z = Math.PI / 2;
+        const wheel = add(new THREE.TorusGeometry(0.27, 0.05, 10, 24), std(0xff2e88, 0.4, 0.3), tx + 0.46, AY, 0);
+        wheel.rotation.y = Math.PI / 2;
+
+        // target silhouette lives here too
+        this.guide = new THREE.Group();
+        this.guide.position.set(0, AY, 0);
+        g.add(this.guide);
+        this.guideLine = new THREE.MeshBasicMaterial({ color: 0x00f0ff, transparent: true, opacity: 0.8,
+          depthTest: false, depthWrite: false, toneMapped: false, side: THREE.DoubleSide });
+        this.guideFill = new THREE.MeshBasicMaterial({ color: 0x00f0ff, transparent: true, opacity: 0.08,
+          depthTest: false, depthWrite: false, toneMapped: false, side: THREE.DoubleSide });
+
+        // shavings (curly ribbons) + chips (bark and dust)
+        const S = 26, cp = [], ci = [];
+        for (let s = 0; s <= S; s++) {
+          const f = s / S, a = f * Math.PI * 4.4, r = 0.055 * (1 + 0.7 * f);
+          cp.push(Math.cos(a) * r, Math.sin(a) * r, f * 0.1 - 0.04, Math.cos(a) * r, Math.sin(a) * r, f * 0.1 + 0.04);
+          if (s < S) { const k = s * 2; ci.push(k, k + 1, k + 2, k + 1, k + 3, k + 2); }
+        }
+        const curl = new THREE.BufferGeometry();
+        curl.setAttribute('position', new THREE.Float32BufferAttribute(cp, 3));
+        curl.setIndex(ci);
+        curl.computeVertexNormals();
+        this.curls = this.makePool(curl, new THREE.MeshStandardMaterial({ roughness: 0.75, side: THREE.DoubleSide }), 520);
+        this.chips = this.makePool(new THREE.BoxGeometry(0.09, 0.025, 0.06),
+          new THREE.MeshStandardMaterial({ roughness: 0.9 }), 240);
+      },
+      buildStand() {
+        const g = this.stand = new THREE.Group();
+        g.position.x = 13;
+        this.scene.add(g);
+        const add = (geo, color, y, rough, metal) => {
+          const m = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ color, roughness: rough, metalness: metal }));
+          m.position.y = y;
+          m.castShadow = m.receiveShadow = true;
+          g.add(m);
+          return m;
+        };
+        add(new THREE.CylinderGeometry(1.7, 1.7, 0.32, 48), 0x2a1560, -0.16, 0.85, 0);
+        this.turnDisc = add(new THREE.CylinderGeometry(0.62, 0.7, 0.12, 36), 0x0aa5b5, 0.06, 0.4, 0.5);
+        add(new THREE.CylinderGeometry(0.05, 0.05, this.STAND + 0.1, 10), 0x9aa3c4, (this.STAND + 0.1) / 2, 0.3, 0.85);
+      },
+      buildProps() {
+        const mk = (geo, color, rough = 0.5, metal = 0.2) => {
+          const m = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ color, roughness: rough, metalness: metal }));
+          m.castShadow = true;
+          return m;
+        };
+        // chisel: tip at the group origin, handle hanging down -y
+        const ch = this.chisel = new THREE.Group();
+        const blade = mk(new THREE.BoxGeometry(0.17, 0.7, 0.035), 0xcfd6ee, 0.22, 0.95);
+        blade.position.y = -0.37;
+        const edge = mk(new THREE.CylinderGeometry(0.085, 0.085, 0.035, 14, 1, false, 0, Math.PI), 0xe8ecff, 0.18, 0.95);
+        edge.rotation.set(Math.PI / 2, 0, Math.PI / 2);
+        edge.position.y = -0.03;
+        const fer = mk(new THREE.CylinderGeometry(0.075, 0.075, 0.12, 14), 0xffe600, 0.35, 0.7);
+        fer.position.y = -0.78;
+        const han = mk(new THREE.CylinderGeometry(0.1, 0.075, 0.8, 16), 0xff2e88, 0.45, 0.05);
+        han.position.y = -1.24;
+        const knob = mk(new THREE.SphereGeometry(0.1, 14, 10), 0xff2e88, 0.45, 0.05);
+        knob.position.y = -1.64;
+        ch.add(blade, edge, fer, han, knob);
+        for (let k = 0; k < 3; k++) {
+          const band = mk(new THREE.CylinderGeometry(0.097 - k * 0.006, 0.095 - k * 0.006, 0.035, 16), 0x0d0221, 0.5, 0);
+          band.position.y = -0.96 - k * 0.1;
+          ch.add(band);
+        }
+        // sanding block: paper face at the origin
+        const sb = this.sander = new THREE.Group();
+        const block = mk(new THREE.BoxGeometry(0.56, 0.16, 0.34), 0xffe600, 0.6, 0);
+        block.position.y = -0.1;
+        const paper = mk(new THREE.BoxGeometry(0.58, 0.025, 0.36), 0x8a5a36, 1, 0);
+        paper.position.y = -0.012;
+        sb.add(block, paper);
+        ch.visible = sb.visible = false;
+        this.scene.add(ch, sb);
+
+        // spray can: nozzle at the group origin
+        const can = this.can = new THREE.Group();
+        const body = mk(new THREE.CylinderGeometry(0.2, 0.2, 0.74, 24), 0xd9def2, 0.25, 0.8);
+        body.position.set(0.16, -0.62, 0);
+        this.canLabel = mk(new THREE.CylinderGeometry(0.204, 0.204, 0.42, 24), 0xff2b2b, 0.4, 0.1);
+        this.canLabel.position.set(0.16, -0.64, 0);
+        const dome = mk(new THREE.SphereGeometry(0.2, 24, 10, 0, Math.PI * 2, 0, Math.PI / 2), 0xd9def2, 0.25, 0.8);
+        dome.position.set(0.16, -0.25, 0);
+        dome.scale.y = 0.5;
+        const noz = mk(new THREE.CylinderGeometry(0.07, 0.07, 0.14, 14), 0xffffff, 0.5, 0);
+        noz.position.set(0.16, -0.08, 0);
+        can.add(body, this.canLabel, dome, noz);
+        can.visible = false;
+        this.scene.add(can);
+
+        const MN = this.MN = 90;
+        this.mistSeed = new Float32Array(MN * 4);
+        for (let i = 0; i < MN * 4; i++) this.mistSeed[i] = Math.random();
+        const mg = new THREE.BufferGeometry();
+        mg.setAttribute('position', new THREE.BufferAttribute(new Float32Array(MN * 3), 3));
+        this.mist = new THREE.Points(mg, new THREE.PointsMaterial({ size: 0.035, transparent: true, opacity: 0.5,
+          depthWrite: false, color: 0xff2b2b }));
+        this.mist.frustumCulled = false;
+        this.mist.visible = false;
+        this.scene.add(this.mist);
+
+        const SN = 46, sp = new Float32Array(SN * 3);
+        for (let i = 0; i < SN; i++) {
+          const a = Math.random() * Math.PI * 2, r = 0.9 + Math.random() * 0.9;
+          sp[i * 3] = Math.cos(a) * r; sp[i * 3 + 1] = Math.random() * 5; sp[i * 3 + 2] = Math.sin(a) * r;
+        }
+        const sg = new THREE.BufferGeometry();
+        sg.setAttribute('position', new THREE.BufferAttribute(sp, 3));
+        this.sparks = new THREE.Points(sg, new THREE.PointsMaterial({ size: 0.11, color: 0xffe600, transparent: true,
+          opacity: 0.9, depthWrite: false, blending: THREE.AdditiveBlending, toneMapped: false }));
+        this.sparks.frustumCulled = false;
+        this.sparks.visible = false;
+        this.scene.add(this.sparks);
+      },
+
+      /* ---------- flying bits ---------- */
+      makePool(geo, mat, n) {
+        const mesh = new THREE.InstancedMesh(geo, mat, n);
+        mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+        const z = new THREE.Matrix4().makeScale(0, 0, 0), col = new THREE.Color(1, 1, 1);
+        for (let i = 0; i < n; i++) { mesh.setMatrixAt(i, z); mesh.setColorAt(i, col); }
+        mesh.castShadow = true;
+        mesh.frustumCulled = false;
+        this.lathe.add(mesh);
+        return { mesh, n, head: 0, items: new Array(n).fill(null) };
+      },
+      spawn(pool, x, y, z, vx, vy, vz, color, sx, sy, sz, life = 0) {
+        const k = pool.head;
+        pool.head = (k + 1) % pool.n;
+        pool.items[k] = {
+          p: new THREE.Vector3(x, y, z), v: new THREE.Vector3(vx, vy, vz),
+          e: new THREE.Euler(Math.random() * 6, Math.random() * 6, Math.random() * 6),
+          av: new THREE.Vector3((Math.random() - 0.5) * 18, (Math.random() - 0.5) * 18, (Math.random() - 0.5) * 18),
+          s: new THREE.Vector3(sx, sy, sz), live: true, t: 0, life,
+        };
+        pool.mesh.setColorAt(k, color);
+        pool.mesh.instanceColor.needsUpdate = true;
+      },
+      floorY(x, z) {
+        if (Math.abs(x) > 4.9 || Math.abs(z) > 1.8) return -0.32;
+        if (Math.abs(x) < 3.8 && Math.abs(z) < 0.4) return 0.5;
+        return 0;
+      },
+      updatePool(pool, dt) {
+        const d = this.dummy;
+        let any = false;
+        for (let k = 0; k < pool.n; k++) {
+          const it = pool.items[k];
+          if (!it || !it.live) continue;
+          any = true;
+          it.t += dt;
+          it.v.y -= 9 * dt;
+          it.v.multiplyScalar(1 - 0.9 * dt);
+          it.p.addScaledVector(it.v, dt);
+          it.e.x += it.av.x * dt; it.e.y += it.av.y * dt; it.e.z += it.av.z * dt;
+          let sc = 1;
+          if (it.life) {
+            sc = Math.max(0, 1 - it.t / it.life);
+            if (sc <= 0) it.live = false;
+          } else {
+            const fy = this.floorY(it.p.x, it.p.z) + 0.03 + it.s.x * 0.04;
+            if (it.p.y < fy && it.v.y < 0) {
+              it.p.y = fy;
+              if (it.v.y > -1.2) { it.live = false; it.e.x = Math.PI / 2 + (Math.random() - 0.5) * 0.5; }
+              it.v.set(it.v.x * 0.45, -it.v.y * 0.25, it.v.z * 0.45);
+              it.av.multiplyScalar(0.4);
+            }
+          }
+          d.position.copy(it.p);
+          d.rotation.copy(it.e);
+          d.scale.copy(it.s).multiplyScalar(sc);
+          d.updateMatrix();
+          pool.mesh.setMatrixAt(k, d.matrix);
+        }
+        if (any) pool.mesh.instanceMatrix.needsUpdate = true;
+      },
+
+      /* ---------- the wood ---------- */
+      rowX(i) { return -this.L / 2 + this.L * i / this.N; },
+      makeBark() {
+        const { N, M } = this;
+        const lat = (gx, gy) => {
+          const g = new Float32Array(gx * (gy + 1));
+          for (let i = 0; i < g.length; i++) g[i] = Math.random();
+          return (u, v) => {
+            u *= gx; v *= gy;
+            const x0 = Math.floor(u), y0 = Math.min(gy - 1, Math.floor(v));
+            let fx = u - x0, fy = v - y0;
+            fx = fx * fx * (3 - 2 * fx); fy = fy * fy * (3 - 2 * fy);
+            const xa = ((x0 % gx) + gx) % gx, xb = (xa + 1) % gx;
+            const a = g[xa + y0 * gx], b = g[xb + y0 * gx], c2 = g[xa + (y0 + 1) * gx], d = g[xb + (y0 + 1) * gx];
+            return (a + (b - a) * fx) * (1 - fy) + (c2 + (d - c2) * fx) * fy;
+          };
+        };
+        const n1 = lat(30, 3), n2 = lat(48, 30), n3 = lat(7, 4), n4 = lat(13, 14);
+        const h = this.barkH = new Float32Array((N + 1) * M);
+        for (let i = 0; i <= N; i++) for (let j = 0; j < M; j++) {
+          const u = j / M, v = i / N;
+          const plate = Math.min(1, Math.abs(n1(u, v) - 0.5) * 6) * (0.72 + 0.28 * Math.min(1, Math.abs(n4(u, v) - 0.5) * 5));
+          h[i * M + j] = (0.22 + 0.78 * plate * (0.65 + 0.35 * n2(u, v))) * (0.78 + 0.22 * n3(u, v));
+        }
+      },
+      makeTurned(i0, i1, capA = true, capB = true) {
+        const { N, M, L, RW, BT } = this, W = M + 1, rows = i1 - i0 + 1;
+        const nO = rows * W, total = nO + 2 * (W + 1), cA = nO, cB = nO + W + 1;
+        const pos = new Float32Array(total * 3), nor = new Float32Array(total * 3);
+        const uv = new Float32Array(total * 2), st = new Float32Array(total * 3);
+        const idx = [];
+        for (let r = 0; r < rows - 1; r++) for (let j = 0; j < M; j++) {
+          const a = r * W + j, b = a + 1, c2 = a + W, d = c2 + 1;
+          idx.push(a, b, c2, b, d, c2);
+        }
+        for (let j = 0; j < M; j++) {
+          if (capA) idx.push(cA, cA + 2 + j, cA + 1 + j);
+          if (capB) idx.push(cB, cB + 1 + j, cB + 2 + j);
+        }
+        for (let r = 0; r < rows; r++) for (let j = 0; j <= M; j++) {
+          uv[(r * W + j) * 2] = j / M; uv[(r * W + j) * 2 + 1] = (i0 + r + 0.5) / (N + 1);
+        }
+        for (let k = nO; k < total; k++) { uv[k * 2 + 1] = -1; st[k * 3] = 1; st[k * 3 + 1] = 0.5; st[k * 3 + 2] = 1; }
+        const geo = new THREE.BufferGeometry();
+        geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+        geo.setAttribute('normal', new THREE.BufferAttribute(nor, 3));
+        geo.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
+        geo.setAttribute('aSt', new THREE.BufferAttribute(st, 3));
+        geo.setIndex(idx);
+        const mesh = new THREE.Mesh(geo, this.woodMat);
+        mesh.castShadow = mesh.receiveShadow = true;
+        mesh.frustumCulled = false;
+        const { prof, pol, barkH, cosT, sinT } = this;
+        const update = (a, b) => {
+          a = Math.max(i0, a); b = Math.min(i1, b);
+          for (let i = a; i <= b; i++) {
+            const x = -L / 2 + L * i / N, p = prof[i], po = pol[i], base = (i - i0) * W * 3;
+            for (let j = 0; j <= M; j++) {
+              const bs = RW + BT * barkH[i * M + (j % M)], cut = p < bs - 1e-4, rr = cut ? p : bs, k = base + j * 3;
+              pos[k] = x; pos[k + 1] = rr * cosT[j]; pos[k + 2] = rr * sinT[j];
+              st[k] = cut ? 1 : 0; st[k + 1] = po; st[k + 2] = 1;
+            }
+          }
+          const na = Math.max(i0, a - 1), nb = Math.min(i1, b + 1);
+          for (let i = na; i <= nb; i++) {
+            const r = (i - i0) * W * 3, ru = (Math.max(i0, i - 1) - i0) * W * 3, rd = (Math.min(i1, i + 1) - i0) * W * 3;
+            for (let j = 0; j <= M; j++) {
+              const jl = (j === 0 ? M - 1 : j - 1) * 3, jr = (j === M ? 1 : j + 1) * 3, k = j * 3;
+              const tx = pos[r + jr] - pos[r + jl], ty = pos[r + jr + 1] - pos[r + jl + 1], tz = pos[r + jr + 2] - pos[r + jl + 2];
+              const ax = pos[rd + k] - pos[ru + k], ay = pos[rd + k + 1] - pos[ru + k + 1], az = pos[rd + k + 2] - pos[ru + k + 2];
+              let nx = ty * az - tz * ay, ny = tz * ax - tx * az, nz = tx * ay - ty * ax;
+              const l = Math.hypot(nx, ny, nz) || 1;
+              nor[r + k] = nx / l; nor[r + k + 1] = ny / l; nor[r + k + 2] = nz / l;
+            }
+          }
+          for (const [c0, row, sx] of [[cA, 0, -1], [cB, rows - 1, 1]]) {
+            pos[c0 * 3] = pos[row * W * 3]; pos[c0 * 3 + 1] = 0; pos[c0 * 3 + 2] = 0;
+            nor[c0 * 3] = sx;
+            for (let j = 0; j <= M; j++) {
+              const s = (row * W + j) * 3, d = (c0 + 1 + j) * 3;
+              pos[d] = pos[s]; pos[d + 1] = pos[s + 1]; pos[d + 2] = pos[s + 2];
+              nor[d] = sx;
+            }
+          }
+          geo.attributes.position.needsUpdate = true;
+          geo.attributes.normal.needsUpdate = true;
+          geo.attributes.aSt.needsUpdate = true;
+        };
+        update(i0, i1);
+        return { geo, mesh, i0, i1, update };
+      },
+      // bore out the top of the finished piece so it's a real cup / vase / bottle
+      makeHollow(i0, i1) {
+        const { M, RW, prof, cosT, sinT } = this, W = M + 1, wall = 0.07;
+        const ri = i => Math.min(prof[i], RW) - wall;
+        const maxRow = i0 + Math.floor((i1 - i0) * 0.9);
+        if (ri(i0) < 0.05) return null;
+        let e = i0;
+        while (e < maxRow && ri(e + 1) > 0.05) e++;
+        if (e - i0 < 4) return null;
+        const rows = e - i0 + 1, pos = [], nor = [], st = [], uv = [], idx = [];
+        const ring = (x, r, nx, nr, ao) => {
+          const l = Math.hypot(nx, nr) || 1;
+          for (let j = 0; j <= M; j++) {
+            pos.push(x, r * cosT[j], r * sinT[j]);
+            nor.push(nx / l, nr / l * cosT[j], nr / l * sinT[j]);
+            st.push(1, 0.5, ao); uv.push(0, -1);
+          }
+        };
+        const x0 = this.rowX(i0);
+        ring(x0, Math.min(prof[i0], RW + this.BT), -1, 0, 1);
+        ring(x0, ri(i0), -1, 0, 1);
+        for (let j = 0; j < M; j++) idx.push(j, W + j, j + 1, j + 1, W + j, W + j + 1);
+        for (let r = 0; r < rows; r++) {
+          const i = i0 + r, a = Math.max(i0, i - 1), b = Math.min(e, i + 1);
+          const slope = (ri(b) - ri(a)) / (this.rowX(b) - this.rowX(a));
+          ring(this.rowX(i), ri(i), slope, -1, 0.85 - 0.6 * r / (rows - 1));
+          if (r < rows - 1) for (let j = 0; j < M; j++) {
+            const p = (2 + r) * W + j, q = p + W;
+            idx.push(p, q, p + 1, p + 1, q, q + 1);
+          }
+        }
+        const xe = this.rowX(e), cB = pos.length / 3;
+        pos.push(xe, 0, 0); nor.push(-1, 0, 0); st.push(1, 0.5, 0.22); uv.push(0, -1);
+        ring(xe, ri(e), -1, 0, 0.25);
+        for (let j = 0; j < M; j++) idx.push(cB, cB + 2 + j, cB + 1 + j);
+        const geo = new THREE.BufferGeometry();
+        geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+        geo.setAttribute('normal', new THREE.Float32BufferAttribute(nor, 3));
+        geo.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
+        geo.setAttribute('aSt', new THREE.Float32BufferAttribute(st, 3));
+        geo.setIndex(idx);
+        const m = new THREE.Mesh(geo, this.woodMat);
+        m.frustumCulled = false;
+        return m;
+      },
+      drop(T) {
+        if (!T) return;
+        T.mesh.traverse(o => o.geometry && o.geometry.dispose());
+        T.mesh.removeFromParent();
+      },
+      newLog(sound = true) {
+        this.drop(this.log);
+        this.drop(this.piece);
+        this.stubs.forEach(s => this.drop(s.T));
+        this.piece = null; this.stubs = [];
+        if (this.pieceG) { this.pieceG.removeFromParent(); this.pieceG = null; }
+        this.prof.fill(this.RO);
+        this.pol.fill(0);
+        this.paintF.fill(0); this.paintU8.fill(0);
+        this.paintTex.needsUpdate = true;
+        this.makeBark();
+        const U = this.U, half = this.L / 2;
+        U.uSeed.value = Math.random() * 40;
+        U.uK1.value.set(-half + 0.6 + Math.random() * 1.5, Math.random() * 6.28, 0.13 + Math.random() * 0.07);
+        U.uK2.value.set(half - 0.6 - Math.random() * 1.5, Math.random() * 6.28, 0.11 + Math.random() * 0.08);
+        this.log = this.makeTurned(0, this.N);
+        this.log.mesh.position.set(0, this.AY, 0);
+        this.lathe.add(this.log.mesh);
+        this.lathe.position.x = 0;
+        this.stand.position.x = 13;
+        this.stage = 'carve';
+        this.spinV = -8;
+        this.matched = false;
+        this.guide.visible = true;
+        this.can.visible = this.mist.visible = this.sparks.visible = false;
+        this.spraying = null; this.held = false;
+        if (sound) {
+          AU.tone({ freq: 150, to: 70, dur: 0.22, gain: 0.3 });
+          AU.burst({ type: 'lowpass', freq: 500, dur: 0.18, gain: 0.35 });
+          buzz(25);
+        }
+      },
+      shapeR(sh, t) {
+        const p = sh.pts;
+        let k = 0;
+        while (k < p.length - 2 && t > p[k + 1][0]) k++;
+        let u = Math.min(1, Math.max(0, (t - p[k][0]) / (p[k + 1][0] - p[k][0])));
+        if (!sh.lin) u = (1 - Math.cos(u * Math.PI)) / 2;
+        return p[k][1] + (p[k + 1][1] - p[k][1]) * u;
+      },
+      setShape(name) {
+        this.shape = name;
+        const sh = this.SHAPES[name], { N, L } = this;
+        const i0 = Math.round((L / 2 - sh.len / 2) / L * N), i1 = Math.round((L / 2 + sh.len / 2) / L * N);
+        this.range = { i0, i1 };
+        this.targ.fill(9);
+        const pts = [];
+        for (let i = i0; i <= i1; i++) {
+          this.targ[i] = this.shapeR(sh, (i - i0) / (i1 - i0));
+          pts.push([this.rowX(i), this.targ[i]]);
+        }
+        for (let i = i1; i >= i0; i--) pts.push([this.rowX(i), -this.targ[i]]);
+        this.guide.children.slice().forEach(m => { m.geometry.dispose(); this.guide.remove(m); });
+        const n = pts.length, w = 0.02, lp = [], li = [];
+        for (let k = 0; k < n; k++) {
+          const a = pts[(k + n - 1) % n], b = pts[(k + 1) % n];
+          let tx = b[0] - a[0], ty = b[1] - a[1];
+          const l = Math.hypot(tx, ty) || 1;
+          tx /= l; ty /= l;
+          lp.push(pts[k][0] - ty * w, pts[k][1] + tx * w, 0, pts[k][0] + ty * w, pts[k][1] - tx * w, 0);
+          const p = k * 2, q = ((k + 1) % n) * 2;
+          li.push(p, p + 1, q, p + 1, q + 1, q);
+        }
+        const lg = new THREE.BufferGeometry();
+        lg.setAttribute('position', new THREE.Float32BufferAttribute(lp, 3));
+        lg.setIndex(li);
+        const line = new THREE.Mesh(lg, this.guideLine);
+        const fill = new THREE.Mesh(new THREE.ShapeGeometry(new THREE.Shape(pts.map(p => new THREE.Vector2(p[0], p[1])))), this.guideFill);
+        line.renderOrder = 21; fill.renderOrder = 20;
+        line.frustumCulled = fill.frustumCulled = false;
+        this.guide.add(fill, line);
+        this.matched = false;
+      },
+
+      /* ---------- buttons ---------- */
+      setTools() {
+        toolsEl.innerHTML = '';
+        const st = this.stage;
+        if (st === 'carve') {
+          const sb = {}, tb = {};
+          Object.entries(this.SHAPES).forEach(([k, sh]) => {
+            sb[k] = toolButton(sh.em, () => {
+              this.setShape(k);
+              Object.entries(sb).forEach(([n, b]) => b.classList.toggle('on', n === k));
+              AU.tone({ freq: 620, to: 900, dur: 0.08, gain: 0.1 });
+            }, 'dot' + (k === this.shape ? ' on' : ''));
+          });
+          const pick = t => {
+            this.tool = t;
+            Object.entries(tb).forEach(([n, b]) => b.classList.toggle('on', n === t));
+            AU.burst({ type: 'bandpass', freq: 900, dur: 0.04, gain: 0.15 });
+            showHint(t === 'sand' ? 'rub the sandpaper along the wood to make it silky' : 'press the chisel into the spinning log');
+          };
+          tb.chisel = toolButton('🔪', () => pick('chisel'), 'dot' + (this.tool === 'chisel' ? ' on' : ''));
+          tb.sand = toolButton('🧽', () => pick('sand'), 'dot' + (this.tool === 'sand' ? ' on' : ''));
+          toolButton('⟳', () => { this.newLog(true); showHint('a fresh log!', 2); }, 'dot');
+          this.paintBtn = toolButton('🎨 PAINT', () => this.toPaint());
+        } else if (st === 'paint') {
+          const cb = [];
+          this.COLORS.forEach(([name, hex], k) => {
+            const b = toolButton('', () => {
+              this.setColor(k);
+              cb.forEach((x, n) => x.classList.toggle('on', n === k));
+              // rattle the can
+              for (let r = 0; r < 4; r++) AU.tone({ at: r * 0.07, freq: 1500 + Math.random() * 500, dur: 0.03, gain: 0.09, type: 'triangle' });
+              buzz([8, 40, 8, 40, 8]);
+            }, 'sw' + (k === this.paintIdx ? ' on' : ''));
+            b.style.background = hex;
+            b.title = name;
+            b.setAttribute('aria-label', name);
+            cb.push(b);
+          });
+          toolButton('✨ DONE', () => this.finish());
+        } else if (st === 'done') {
+          toolButton('🎨 MORE', () => {
+            this.stage = 'paint'; this.sparks.visible = false; this.spinV = 2.4;
+            this.setTools();
+          });
+          toolButton('🪵 NEW LOG', () => { this.newLog(true); this.setTools(); showHint(this.hint); });
+        }
+        toolsEl.classList.toggle('hidden', !toolsEl.children.length);
+      },
+      setColor(k) {
+        this.paintIdx = k;
+        const c = new THREE.Color(this.COLORS[k][1]);
+        this.canLabel.material.color.copy(c);
+        this.mist.material.color.copy(c);
+        const h = this.COLORS[k][1];
+        this.paintRGB = [parseInt(h.slice(1, 3), 16), parseInt(h.slice(3, 5), 16), parseInt(h.slice(5, 7), 16)];
+      },
+
+      /* ---------- pointer ---------- */
+      wpp() { // world units per screen pixel at the work
+        return 2 * camera.position.distanceTo(this.camLook) * Math.tan(camera.fov * Math.PI / 360) / window.innerHeight;
+      },
+      aim(p, start) {
+        setRay(p);
+        const o = raycaster.ray.origin, d = raycaster.ray.direction;
+        if (Math.abs(d.z) < 1e-5) return;
+        const t = -o.z / d.z, wx = o.x + d.x * t, dy = o.y + d.y * t - this.AY;
+        if (start || !this.held) this.side = dy > 0 ? 1 : -1;
+        const off = p.type === 'touch' ? 46 * this.wpp() : 0;   // keep the cut visible above a fingertip
+        this.tipX = Math.min(this.L / 2, Math.max(-this.L / 2, wx));
+        this.tipD = Math.max(this.MINR, this.side * dy - off);
+      },
+      down(p) {
+        if (this.ptrId !== null) return;
+        if (this.stage === 'carve') {
+          this.ptrId = p.id;
+          this.aim(p, true);
+          this.held = true; this.hover = true;
+        } else if (this.stage === 'paint') {
+          this.ptrId = p.id;
+          this.spraying = { x: p.x, y: p.y };
+          AU.burst({ type: 'highpass', freq: 5200, dur: 0.05, gain: 0.2 });
+        }
+      },
+      move(p) {
+        if (this.stage === 'carve') {
+          if (this.held && p.id !== this.ptrId) return;
+          if (this.held || p.type === 'mouse') { this.aim(p, false); this.hover = true; }
+        } else if (this.spraying && p.id === this.ptrId) {
+          this.spraying.x = p.x; this.spraying.y = p.y;
+        }
+      },
+      up(p) {
+        if (p.id !== this.ptrId) return;
+        this.ptrId = null;
+        this.held = false;
+        this.spraying = null;
+        if (p.type !== 'mouse') this.hover = false;
+      },
+
+      /* ---------- carving ---------- */
+      woodTint(r, out) {
+        if (r > this.RW + 0.02) return out.setRGB(0.2 + Math.random() * 0.12, 0.13 + Math.random() * 0.07, 0.08);
+        const sap = Math.min(1, Math.max(0, (r - 0.45) / 0.25)), j = 0.9 + Math.random() * 0.2;
+        return out.setRGB((0.62 + 0.26 * sap) * j, (0.4 + 0.28 * sap) * j, (0.2 + 0.22 * sap) * j);
+      },
+      carveStep(dt) {
+        const { N, L, MINR, RW, prof, pol, targ } = this;
+        const fx = (this.tipX + L / 2) / L * N, sand = this.tool === 'sand';
+        const wR = (sand ? 0.28 : 0.13) / L * N;
+        const a = Math.max(0, Math.floor(fx - wR)), b = Math.min(N, Math.ceil(fx + wR));
+        let removed = 0, bark = 0, touch = 0;
+        if (!sand) {
+          for (let i = a; i <= b; i++) {
+            const u = (i - fx) / wR, tgt = Math.max(MINR, this.tipD + 0.1 * u * u), cur = prof[i];
+            if (cur <= tgt) continue;
+            const rate = cur > RW ? 2.4 : 1.05;
+            let step = Math.min(cur - tgt, rate * dt);
+            // the wood inside the glowing shape is "harder": easy to stop on the line
+            if (targ[i] < 5) step = Math.min(step, Math.max(0, cur - targ[i]) + rate * 0.2 * dt);
+            prof[i] = cur - step;
+            pol[i] = 0;
+            removed += step * cur;
+            if (cur > RW) bark += step;
+          }
+        } else {
+          for (let i = a; i <= b; i++) {
+            const cur = prof[i];
+            if (this.tipD > cur + 0.04) continue;
+            touch++;
+            let avg = 0, cnt = 0;
+            for (let k = Math.max(0, i - 3); k <= Math.min(N, i + 3); k++) { avg += prof[k]; cnt++; }
+            avg /= cnt;
+            let nr = cur;
+            if (cur > avg) nr -= (cur - avg) * Math.min(1, 7 * dt);
+            if (nr > this.tipD) nr -= Math.min(nr - this.tipD, (cur > RW ? 0.5 : 0.09) * dt);
+            nr = Math.max(MINR, nr);
+            removed += (cur - nr) * cur;
+            prof[i] = nr;
+            pol[i] = Math.min(1, pol[i] + 2.4 * dt);
+          }
+        }
+        if (removed > 0 || touch) this.log.update(a - 1, b + 1);
+
+        const ci = Math.min(N, Math.max(0, Math.round(fx))), rs = prof[ci];
+        const cy = this.AY + this.side * rs;
+        const col = this._col || (this._col = new THREE.Color());
+        if (!sand) {
+          this.emitAcc += removed * 9;
+          let n = 0;
+          while (this.emitAcc > 1 && n++ < 4) {
+            this.emitAcc -= 1;
+            const isBark = rs > RW && Math.random() < 0.8;
+            this.woodTint(isBark ? 1 : rs, col);
+            const vx = (Math.random() - 0.5) * 2.6, vy = this.side < 0 ? 0.4 + Math.random() * 2.8 : 2 + Math.random() * 2.6;
+            const vz = this.side < 0 ? 0.9 + Math.random() * 2.6 : -1 + Math.random() * 2.8;
+            if (isBark) {
+              const s = 0.6 + Math.random() * 1.1;
+              this.spawn(this.chips, this.tipX, cy, 0.1, vx, vy, vz, col, s, s, s);
+            } else {
+              const s = 0.55 + Math.random() * 1.0;
+              this.spawn(this.curls, this.tipX, cy, 0.1, vx, vy, vz, col, s, s, 0.7 + Math.random() * 1.6);
+            }
+          }
+          if (this.emitAcc > 4) this.emitAcc = 4;
+        } else if (touch && Math.random() < 0.6) {
+          this.woodTint(Math.min(rs, 0.75), col);
+          const s = 0.12 + Math.random() * 0.16;
+          this.spawn(this.chips, this.tipX + (Math.random() - 0.5) * 0.4, cy, 0.15,
+            (Math.random() - 0.5) * 1.2, Math.random() * 1.2, 0.3 + Math.random() * 1.4, col, s, s * 2, s, 0.5 + Math.random() * 0.5);
+        }
+
+        const lvl = Math.min(1, removed / dt / 6);
+        this.cutLevel += ((sand ? 0 : lvl) - this.cutLevel) * Math.min(1, dt * 18);
+        this.sandLevel += ((sand && touch ? 0.55 + 0.45 * Math.min(1, removed / dt * 3) : 0) - this.sandLevel) * Math.min(1, dt * 14);
+        this.barkCut = bark;
+        if (bark > 0 && modeTime - this.lastCrk > 0.07) {
+          this.lastCrk = modeTime;
+          AU.crackle({ count: 3, freq: 1100, spread: 0.012, gain: 0.16 });
+        }
+        if (!sand && lvl > 0.04 && Math.random() < dt * 3) {
+          AU.burst({ type: 'bandpass', freq: 2400, sweep: 900, q: 3, dur: 0.12, gain: 0.07 });   // a long curl zips off
+        }
+        // haptics: a steady rumble through the chisel, rougher in the bark
+        const hl = sand ? (touch ? 0.25 : 0) : lvl;
+        if (hl > 0.03 && modeTime - this.lastBuzz > 0.05) {
+          this.lastBuzz = modeTime;
+          buzz(bark > 0 ? 38 : Math.round(8 + hl * 30));
+        }
+      },
+      checkMatch() {
+        const { i0, i1 } = this.range;
+        let ok = 0;
+        for (let i = i0; i <= i1; i++) if (Math.abs(this.prof[i] - this.targ[i]) < 0.045) ok++;
+        if (ok / (i1 - i0 + 1) > 0.9 && !this.matched) {
+          this.matched = true;
+          showHint('lovely! sand it smooth 🧽 or tap 🎨 PAINT', 5);
+          [660, 880, 1320].forEach((f, k) => AU.tone({ at: k * 0.09, freq: f, dur: 0.35, gain: 0.1 }));
+          buzz([20, 50, 20]);
+          this.paintBtn?.classList.add('on');
+        }
+      },
+
+      /* ---------- part off + paint ---------- */
+      toPaint() {
+        if (this.stage !== 'carve') return;
+        const { i0, i1 } = this.range, { N } = this;
+        this.stage = 'move';
+        this.held = false; this.hover = false; this.ptrId = null;
+        this.chisel.visible = this.sander.visible = false;
+        this.guide.visible = false;
+        const hollow = this.makeHollow(i0, i1);
+        const T = this.piece = this.makeTurned(i0, i1, !hollow, true);
+        if (hollow) T.mesh.add(hollow);
+        const g = this.pieceG = new THREE.Group();
+        g.position.set(0, this.AY, 0);
+        g.add(T.mesh);
+        this.scene.add(g);
+        [[0, i0], [i1, N]].forEach(([a, b], k) => {
+          if (b - a < 2) return;
+          const S = this.makeTurned(a, b);
+          S.mesh.position.set(0, this.AY, 0);
+          S.mesh.rotation.x = this.spin;
+          this.lathe.add(S.mesh);
+          this.stubs.push({ T: S, vy: 0, vx: (k ? 1 : -1) * 0.5, floor: 0.5 + this.RO });
+        });
+        this.drop(this.log);
+        this.log = null;
+        this.pieceLen = this.SHAPES[this.shape].len;
+        this.pieceFrom = g.position.clone();
+        this.pieceTo = new THREE.Vector3(0, this.STAND + this.rowX(i1), 0);
+        this.tw = 0;
+        this.setColor(this.paintIdx);
+        this.setTools();
+        AU.burst({ type: 'bandpass', freq: 1800, sweep: 500, q: 2, dur: 0.3, gain: 0.3 });
+        AU.tone({ at: 0.28, freq: 160, to: 60, dur: 0.25, gain: 0.35 });
+        AU.burst({ at: 0.28, type: 'lowpass', freq: 600, dur: 0.15, gain: 0.35 });
+        buzz([30, 200, 60]);
+        after(1.5, () => {
+          if (this.stage !== 'move') return;
+          this.stage = 'paint';
+          this.setTools();
+          showHint('pick a colour · hold on the wood to spray', 5);
+        });
+      },
+      hitPiece() {
+        const g = this.pieceG, ray = raycaster.ray, { i0, i1 } = this.range, { N, L, prof } = this;
+        this.inv.copy(g.matrixWorld).invert();
+        const o = tmpV.copy(ray.origin).applyMatrix4(this.inv), d = tmpV2.copy(ray.direction).transformDirection(this.inv);
+        const R = this.RO + 0.02, A = d.y * d.y + d.z * d.z, B = 2 * (o.y * d.y + o.z * d.z), C = o.y * o.y + o.z * o.z - R * R;
+        const disc = B * B - 4 * A * C;
+        if (A < 1e-9 || disc < 0) return null;
+        const sq = Math.sqrt(disc), t0 = (-B - sq) / (2 * A), t1 = (-B + sq) / (2 * A);
+        const inside = t => {
+          const x = o.x + d.x * t, fi = (x + L / 2) / L * N;
+          if (fi < i0 || fi > i1) return false;
+          const k = Math.min(N - 1, Math.floor(fi)), f = fi - k;
+          return Math.hypot(o.y + d.y * t, o.z + d.z * t) < prof[k] + (prof[k + 1] - prof[k]) * f;
+        };
+        const steps = 56;
+        let prev = t0;
+        for (let s = 1; s <= steps; s++) {
+          const t = t0 + (t1 - t0) * s / steps;
+          if (inside(t)) {
+            let lo = prev, hi = t;
+            for (let k = 0; k < 7; k++) { const m = (lo + hi) / 2; if (inside(m)) hi = m; else lo = m; }
+            const y = o.y + d.y * hi, z = o.z + d.z * hi;
+            return { x: o.x + d.x * hi, ang: Math.atan2(z, y) - this.spin, r: Math.hypot(y, z),
+              world: tmpV3.copy(ray.origin).addScaledVector(ray.direction, hi) };
+          }
+          prev = t;
+        }
+        return null;
+      },
+      deposit(xl, ang, r, dt) {
+        const { TW, TH, L, paintF: F, paintU8: U8 } = this, TAU = Math.PI * 2, sig = 0.12;
+        const cy = (xl + L / 2) / L * TH, cx = (((ang / TAU) % 1) + 1) % 1 * TW;
+        const ry = Math.ceil(sig * 2.5 / L * TH);
+        const rx = Math.ceil(Math.min(1.3, sig * 2.5 / Math.max(r, 0.06)) / TAU * TW);
+        const [cr, cg, cb] = this.paintRGB, strength = Math.min(1.5, dt * 60) * 0.085, i2 = 1 / (2 * sig * sig);
+        for (let py = Math.max(0, Math.floor(cy - ry)); py <= Math.min(TH - 1, Math.ceil(cy + ry)); py++) {
+          const dyw = (py + 0.5 - cy) / TH * L;
+          for (let qx = Math.floor(cx - rx); qx <= Math.ceil(cx + rx); qx++) {
+            const da = (qx + 0.5 - cx) / TW * TAU, face = Math.cos(da);
+            if (face < 0.15) continue;
+            const dxw = r * Math.sin(da);
+            const a = strength * Math.exp(-(dxw * dxw + dyw * dyw) * i2) * face * (0.3 + 1.4 * Math.random());
+            if (a < 0.0015) continue;
+            const k = ((((qx % TW) + TW) % TW) + py * TW) * 4;
+            const ad = F[k + 3], ao = a + ad * (1 - a), w = a / ao;
+            F[k] += (cr - F[k]) * w; F[k + 1] += (cg - F[k + 1]) * w; F[k + 2] += (cb - F[k + 2]) * w; F[k + 3] = ao;
+            U8[k] = F[k]; U8[k + 1] = F[k + 1]; U8[k + 2] = F[k + 2]; U8[k + 3] = ao * 255;
+          }
+        }
+        this.paintTex.needsUpdate = true;
+      },
+      sprayStep(dt, t) {
+        const s = this.spraying;
+        let level = 0;
+        if (s) {
+          setRay(s);
+          const hit = this.hitPiece();
+          const target = this._tg || (this._tg = new THREE.Vector3());
+          if (hit) {
+            target.copy(hit.world);
+            this.deposit(hit.x, hit.ang, hit.r, dt);
+          } else {
+            const o = raycaster.ray.origin, d = raycaster.ray.direction;
+            target.copy(o).addScaledVector(d, -o.z / d.z);
+          }
+          this.can.position.set(target.x + 0.85, target.y + 0.1, target.z + 1.0);
+          const nz = this.can.position, mp = this.mist.geometry.attributes.position, sd = this.mistSeed;
+          for (let i = 0; i < this.MN; i++) {
+            const f = (sd[i * 4] + t * 5) % 1, sp = 0.3 * f;
+            mp.setXYZ(i, nz.x + (target.x - nz.x) * f + (sd[i * 4 + 1] - 0.5) * sp,
+              nz.y + (target.y - nz.y) * f + (sd[i * 4 + 2] - 0.5) * sp,
+              nz.z + (target.z - nz.z) * f + (sd[i * 4 + 3] - 0.5) * sp);
+          }
+          mp.needsUpdate = true;
+          level = 0.26;
+          if (modeTime - this.lastBuzz > 0.07) { this.lastBuzz = modeTime; buzz(hit ? 10 : 5); }
+        }
+        this.can.visible = this.mist.visible = !!s;
+        this.loopSpray?.set(level, 0.02);
+      },
+      finish() {
+        if (this.stage !== 'paint') return;
+        this.stage = 'done';
+        this.spraying = null; this.ptrId = null;
+        this.can.visible = this.mist.visible = false;
+        this.loopSpray?.set(0);
+        this.sparks.visible = true;
+        this.spinV = 1.5;
+        [523, 659, 784, 1047, 1319].forEach((f, k) => AU.tone({ at: k * 0.1, freq: f, dur: 0.6, gain: 0.12 }));
+        buzz([20, 60, 20, 60, 50]);
+        this.setTools();
+        showHint('beautiful! ✨', 4);
+      },
+
+      /* ---------- per-frame ---------- */
+      frame(dt, snap) {
+        const carveView = this.stage === 'carve', len = this.pieceLen;
+        const W = carveView ? (camera.aspect < 1 ? 5.1 : 6.8) : 3.2;
+        const H = carveView ? 4.6 : len + 1.7;
+        const vf = camera.fov * Math.PI / 360, hf = Math.atan(Math.tan(vf) * camera.aspect);
+        const dist = Math.max(W / 2 / Math.tan(hf), H / 2 / Math.tan(vf));
+        const el = carveView ? 0.13 : 0.34;
+        const look = tmpV.set(0, carveView ? this.AY - 0.4 : this.STAND + len / 2 - 0.3, 0);
+        const pos = tmpV2.set(0, look.y + Math.sin(el) * dist, Math.cos(el) * dist);
+        const k = snap ? 1 : 1 - Math.exp(-dt * 3.2);
+        this.camLook.lerp(look, k);
+        this.camPos.lerp(pos, k);
+        camera.position.copy(this.camPos);
+        camera.lookAt(this.camLook);
+      },
+      update(dt, t) {
+        this.spin += this.spinV * dt;
+        if (this.log) this.log.mesh.rotation.x = this.spin;
+        if (this.piece) this.piece.mesh.rotation.x = this.spin;
+        this.chuck.rotation.x = this.stage === 'carve' ? this.spin : this.chuck.rotation.x;
+        this.guideLine.opacity = 0.62 + 0.25 * Math.sin(t * 3);
+
+        if (this.stage === 'carve') {
+          if (this.held) this.carveStep(dt);
+          else { this.cutLevel *= Math.pow(0.0001, dt); this.sandLevel *= Math.pow(0.0001, dt); }
+          const sand = this.tool === 'sand', tl = sand ? this.sander : this.chisel;
+          this.chisel.visible = this.hover && !sand;
+          this.sander.visible = this.hover && sand;
+          if (this.hover) {
+            const ci = Math.min(this.N, Math.max(0, Math.round((this.tipX + this.L / 2) / this.L * this.N)));
+            const r = Math.max(this.tipD, this.prof[ci]), jit = this.cutLevel * 0.012;
+            tl.position.set(this.tipX + (Math.random() - 0.5) * jit, this.AY + this.side * r + (Math.random() - 0.5) * jit, 0.02);
+            tl.rotation.set(this.side < 0 ? -0.5 : 0.5, 0, this.side < 0 ? 0 : Math.PI);
+          }
+          if (t - this.lastMatch > 0.4) { this.lastMatch = t; this.checkMatch(); }
+        } else if (this.stage === 'move') {
+          this.tw = Math.min(1, this.tw + dt / 1.3);
+          const k = this.tw * this.tw * (3 - 2 * this.tw);
+          this.lathe.position.x = -15 * k * k;
+          this.stand.position.x = 13 * (1 - k);
+          this.pieceG.position.lerpVectors(this.pieceFrom, this.pieceTo, k);
+          this.pieceG.rotation.z = -Math.PI / 2 * k;
+          this.spinV = -8 + 10.4 * k;
+        } else if (this.stage === 'paint') {
+          this.sprayStep(dt, t);
+        } else if (this.stage === 'done') {
+          const sp = this.sparks.geometry.attributes.position;
+          for (let i = 0; i < sp.count; i++) sp.setY(i, (sp.getY(i) + dt * (0.5 + (i % 5) * 0.12)) % 5);
+          sp.needsUpdate = true;
+          this.sparks.rotation.y += dt * 0.5;
+          this.sparks.material.opacity = 0.65 + 0.3 * Math.sin(t * 9);
+        }
+        if (this.stage !== 'carve') { this.cutLevel = 0; this.sandLevel = 0; this.turnDisc.rotation.y = -this.spin; }
+
+        // parted-off ends drop onto the lathe bed
+        for (const s of this.stubs) {
+          const m = s.T.mesh;
+          if (m.position.y > s.floor || s.vy > 0) {
+            s.vy -= 9 * dt;
+            m.position.y += s.vy * dt;
+            m.position.x += s.vx * dt;
+            m.rotation.x += this.spinV * dt * 0.3;
+            if (m.position.y <= s.floor) {
+              m.position.y = s.floor;
+              if (s.vy < -1) { AU.tone({ freq: 120, to: 60, dur: 0.12, gain: 0.25 }); s.vy = -s.vy * 0.25; } else s.vy = 0;
+            }
+          }
+        }
+        this.updatePool(this.curls, dt);
+        this.updatePool(this.chips, dt);
+
+        // sound follows the work
+        const carving = this.stage === 'carve';
+        this.loopMotor?.set(carving ? 0.15 : 0, 0.3);
+        this.loopCut?.set(this.cutLevel * 0.4);
+        this.loopCut?.freq(1000 + this.cutLevel * 900 + (this.barkCut > 0 ? -350 : 0));
+        this.loopLow?.set(this.cutLevel * 0.26);
+        this.loopSand?.set(this.sandLevel * 0.26);
+        this.frame(dt);
+      },
+      dispose() {
+        this.loopMotor?.stop(); this.loopCut?.stop(); this.loopLow?.stop(); this.loopSand?.stop(); this.loopSpray?.stop();
+        this.paintTex?.dispose();
+        this.guideLine?.dispose(); this.guideFill?.dispose();
+        buzz(0);
+      },
+    };
+
     /* ================= registry + menu ================= */
-    const MODES = { slime, sand, flower, magnet, poppet, squishy, keyboard, wax };
+    const MODES = { slime, sand, flower, magnet, poppet, squishy, keyboard, wax, carve };
     const MENU = [
       ['slime', '🫠', 'SLIME'], ['sand', '🏖️', 'SAND'],
       ['flower', '🌸', 'FLOWER'], ['magnet', '🧲', 'MAGNET'],
       ['poppet', '🫧', 'POPPET'], ['squishy', '🍮', 'SQUISHY'],
       ['keyboard', '⌨️', 'KEYBOARD'], ['wax', '🕯️', 'WAX'],
+      ['carve', '🪵', 'CARVE'],
     ];
     const gridEl = document.getElementById('grid');
     MENU.forEach(([key, em, nm]) => {
@@ -1851,7 +2909,7 @@
       const prev = pointers.get(e.pointerId);
       const dx = prev ? e.clientX - prev.x : 0;
       const dy = prev ? e.clientY - prev.y : 0;
-      return { id: e.pointerId, x: e.clientX, y: e.clientY, dx, dy, held };
+      return { id: e.pointerId, x: e.clientX, y: e.clientY, dx, dy, held, type: e.pointerType };
     }
     canvas.addEventListener('pointerdown', e => {
       e.preventDefault();
